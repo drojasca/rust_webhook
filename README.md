@@ -44,7 +44,24 @@ Subscribe a subscriber API key to an event and one or more webhook URLs:
 curl -i -X POST http://localhost:3000/subscribe \
   -H 'bearer: YOUR_SUBSCRIBER_API_KEY' \
   -H 'Content-Type: application/json' \
-  -d '{"post_urls":["https://example.com/webhooks/post-created"],"event":"post.created"}'
+  -d '{"post_urls":["https://example.com/webhooks/post-created", "https://example.com/webhooks/post-created"],"event":"post.created"}'
+```
+
+The response includes the subscription's `sub_id`. Use that ID and the same
+subscriber API key to replace the subscription's webhook URLs:
+
+```sh
+curl -i -X PUT http://localhost:3000/subscription/YOUR_SUBSCRIPTION_ID \
+  -H 'bearer: YOUR_SUBSCRIBER_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"post_urls":["https://example.com/webhooks/post-created","https://example.com/webhooks/post-updated"]}'
+```
+
+Delete the subscription (returns `204 No Content`):
+
+```sh
+curl -i -X DELETE http://localhost:3000/subscription/YOUR_SUBSCRIPTION_ID \
+  -H 'bearer: YOUR_SUBSCRIBER_API_KEY'
 ```
 
 Other example requests, which can also be run from your host:

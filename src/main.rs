@@ -5,7 +5,7 @@ use axum::middleware::from_fn_with_state;
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
-    routing::post,
+    routing::{post, put},
     Json, Router,
 };
 use jsonschema::Validator;
@@ -16,7 +16,7 @@ use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
 use std::collections::HashMap;
 use std::error::Error;
 
-use crate::auth::AuthUser;
+use crate::auth::AuthorizedUser;
 
 const UNIQUE_VIOLATION_SQLSTATE: &str = "23505";
 
@@ -55,6 +55,11 @@ struct SubscribePayload {
     event: String,
 }
 
+#[derive(Deserialize)]
+struct UpdatePayload {
+    post_urls: Vec<String>,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let pool = initialize_db().await?;
@@ -83,6 +88,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 app_state.clone(),
                 auth::require_sub,
             )),
+        )
+        .route(
+            "/subscription/{sub_id}",
+            put(sub_update_handler).delete(sub_delete_handler),
         )
         .with_state(app_state);
 
@@ -192,10 +201,12 @@ async fn create_pub_handler(
 }
 
 async fn sub_handler(
-    Extension(auth_user): Extension<AuthUser>,
+    Extension(auth_user): Extension<AuthorizedUser>,
     State(state): State<AppState>,
     Json(body): Json<SubscribePayload>,
 ) -> Result<Json<SubId>, (StatusCode, &'static str)> {
+    // TODO: HANDLE DUPLICATE WITHIN REQUEST
+
     if !state.validators.contains_key(&body.event) {
         return Err((StatusCode::BAD_REQUEST, "Unknown event"));
     }
@@ -255,4 +266,71 @@ async fn sub_handler(
     Ok(Json(SubId {
         sub_id: sub_id.to_string(),
     }))
+}
+
+async fn sub_update_handler(
+    authenticated_user: auth::AuthenticatedUser,
+    State(state): State<AppState>,
+    Json(body): Json<UpdatePayload>,
+) -> Result<Json<SubId>, (StatusCode, &'static str)> {
+    let sub_id = authenticated_user.sub_id;
+    // TODO: HANDLE DUPLICATE WITHIN REQUEST
+
+    let mut tx = state.pool.begin().await.map_err(|err| {
+        tracing::error!("Failed to begin transaction: {:?}", err);
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    })?;
+
+    sqlx::query("DELETE FROM subscription_urls WHERE sub_id = $1")
+        .bind(sub_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            tracing::error!("Failed to delete subscription urls: {:?}", err);
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+
+    for url in body.post_urls {
+        let _ = sqlx::query!(
+            "INSERT INTO subscription_urls (sub_id, post_url)
+            VALUES ($1, $2)",
+            sub_id,
+            url
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            tracing::error!(
+                "Failed to associate subscription with url: {:?}",
+                err
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+    }
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!("Transaction Failed: {:?}", err);
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    })?;
+
+    Ok(Json(SubId {
+        sub_id: sub_id.to_string(),
+    }))
+}
+
+async fn sub_delete_handler(
+    authenticated_user: auth::AuthenticatedUser,
+    State(state): State<AppState>,
+) -> Result<StatusCode, (StatusCode, &'static str)> {
+    let sub_id = authenticated_user.sub_id;
+
+    sqlx::query("DELETE FROM subscriptions WHERE sub_id = $1")
+        .bind(sub_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!("Failed to delete subscription: {:?}", err);
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
