@@ -10,10 +10,9 @@ use axum::{
 };
 use jsonschema::Validator;
 use lapin::{Channel, Connection, ConnectionProperties};
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 
 use crate::auth::AuthorizedUser;
@@ -49,14 +48,31 @@ struct EventPayload {
     payload: serde_json::Value,
 }
 
+fn deserialize_unique_urls<'de, D>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let urls = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = HashSet::new();
+
+    Ok(urls
+        .into_iter()
+        .filter(|url| seen.insert(url.clone()))
+        .collect())
+}
+
 #[derive(Deserialize)]
 struct SubscribePayload {
+    #[serde(deserialize_with = "deserialize_unique_urls")]
     post_urls: Vec<String>,
     event: String,
 }
 
 #[derive(Deserialize)]
 struct UpdatePayload {
+    #[serde(deserialize_with = "deserialize_unique_urls")]
     post_urls: Vec<String>,
 }
 
@@ -205,8 +221,6 @@ async fn sub_handler(
     State(state): State<AppState>,
     Json(body): Json<SubscribePayload>,
 ) -> Result<Json<SubId>, (StatusCode, &'static str)> {
-    // TODO: HANDLE DUPLICATE WITHIN REQUEST
-
     if !state.validators.contains_key(&body.event) {
         return Err((StatusCode::BAD_REQUEST, "Unknown event"));
     }
@@ -274,7 +288,6 @@ async fn sub_update_handler(
     Json(body): Json<UpdatePayload>,
 ) -> Result<Json<SubId>, (StatusCode, &'static str)> {
     let sub_id = authenticated_user.sub_id;
-    // TODO: HANDLE DUPLICATE WITHIN REQUEST
 
     let mut tx = state.pool.begin().await.map_err(|err| {
         tracing::error!("Failed to begin transaction: {:?}", err);

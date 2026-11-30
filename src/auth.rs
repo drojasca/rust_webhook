@@ -89,32 +89,26 @@ impl FromRequestParts<crate::AppState> for AuthenticatedUser {
 
         let key_id = auth_user.key_id;
         let result = sqlx::query!(
-            r#"SELECT EXISTS(
-                SELECT 1
+            "SELECT key_id
                 FROM subscriptions
-                WHERE sub_id = $1 AND key_id = $2
-            )"#,
-            &sub_id,
-            &key_id
+                WHERE sub_id = $1",
+            &sub_id
         )
         .fetch_one(&state.pool)
         .await
-        .map_err(|err| {
-            tracing::error!("Failed to execute query: {:?}", err);
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        .map_err(|err| match err {
+            sqlx::Error::RowNotFound => {
+                tracing::error!("subscription not found: {:?}", err);
+                (StatusCode::NOT_FOUND, "Subscription not found")
+            }
+            _ => {
+                tracing::error!("Failed to execute query: {:?}", err);
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            }
         })?;
-        match result.exists {
-            Some(true) => {}
-            Some(false) => {
-                return Err((StatusCode::NOT_FOUND, "subscription not found"));
-            }
-            None => {
-                tracing::error!("Subscription check returned NULL");
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal server error",
-                ));
-            }
+
+        if result.key_id != key_id {
+            return Err((StatusCode::FORBIDDEN, "Not authorized"));
         }
         Ok(AuthenticatedUser { sub_id })
     }
