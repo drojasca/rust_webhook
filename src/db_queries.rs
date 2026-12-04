@@ -1,0 +1,133 @@
+use sqlx::{types::Uuid, Executor, Postgres};
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ApiKeyRecord {
+    pub(crate) key_id: Uuid,
+    pub(crate) permission: String,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct SubscriptionIdRecord {
+    pub(crate) sub_id: Uuid,
+}
+
+pub(crate) async fn delete_subscription<'e, E>(
+    executor: E,
+    sub_id: Uuid,
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query!("DELETE FROM subscriptions WHERE sub_id = $1", sub_id)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_subscription_urls<'e, E>(
+    executor: E,
+    sub_id: Uuid,
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query!("DELETE FROM subscription_urls WHERE sub_id = $1", sub_id)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn insert_subscription_url<'e, E>(
+    executor: E,
+    sub_id: Uuid,
+    post_url: &str,
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query!(
+        "INSERT INTO subscription_urls (sub_id, post_url)
+        VALUES ($1, $2)",
+        sub_id,
+        post_url
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn insert_subscription<'e, E>(
+    executor: E,
+    key_id: Uuid,
+    event_type: &str,
+) -> Result<SubscriptionIdRecord, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let row = sqlx::query!(
+        "INSERT INTO subscriptions (key_id, event_type)
+        VALUES ($1, $2)
+        RETURNING sub_id AS \"sub_id!\"",
+        key_id,
+        event_type
+    )
+    .fetch_one(executor)
+    .await?;
+    Ok(SubscriptionIdRecord { sub_id: row.sub_id })
+}
+
+pub(crate) async fn insert_api_key<'e, E>(
+    executor: E,
+    key_hash: &str,
+    permission: &str,
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query!(
+        "INSERT INTO api_keys (key_hash, permission)
+        VALUES ($1, $2)",
+        key_hash,
+        permission
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn get_api_key<'e, E>(
+    executor: E,
+    key_hash: &str,
+) -> Result<Option<ApiKeyRecord>, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let row = sqlx::query!(
+        "SELECT key_id, permission
+        FROM api_keys
+        WHERE key_hash = $1",
+        key_hash
+    )
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(|row| ApiKeyRecord {
+        key_id: row.key_id,
+        permission: row.permission,
+    }))
+}
+
+pub(crate) async fn get_subscription_key_id<'e, E>(
+    executor: E,
+    sub_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let row = sqlx::query!(
+        "SELECT key_id FROM subscriptions WHERE sub_id = $1",
+        sub_id
+    )
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(|row| row.key_id))
+}

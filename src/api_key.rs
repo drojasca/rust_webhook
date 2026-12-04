@@ -7,6 +7,16 @@ pub(crate) enum Permission {
     Publisher,
 }
 
+impl Permission {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Subscriber => "subscribe",
+            Self::Publisher => "publish",
+        }
+    }
+}
+
 pub(crate) fn generate_api_key(permission: Permission) -> String {
     const PASSWORD_LEN: usize = 16;
     let mut rng = rand::rng();

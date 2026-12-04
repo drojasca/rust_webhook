@@ -16,6 +16,23 @@ pub(crate) struct AuthorizedUser {
     pub(crate) permission: String,
 }
 
+enum PermissionRequirement {
+    Admin,
+    Subscriber,
+}
+
+fn has_permission(
+    user: &AuthorizedUser,
+    requirement: PermissionRequirement,
+) -> bool {
+    match requirement {
+        PermissionRequirement::Admin => user.permission == "admin",
+        PermissionRequirement::Subscriber => {
+            user.permission == "subscribe" || user.permission == "admin"
+        }
+    }
+}
+
 impl FromRequestParts<crate::AppState> for AuthorizedUser {
     type Rejection = (StatusCode, &'static str);
 
@@ -33,18 +50,12 @@ impl FromRequestParts<crate::AppState> for AuthorizedUser {
         })?;
 
         let key_hash = api_key::hash_key(api_key);
-        let result = sqlx::query!(
-            "SELECT key_id, permission FROM 
-            api_keys WHERE
-            key_hash = $1",
-            key_hash
-        )
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|err| {
-            tracing::error!("Failed to execute query: {:?}", err);
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-        })?;
+        let result = crate::db_queries::get_api_key(&state.pool, &key_hash)
+            .await
+            .map_err(|err| {
+                tracing::error!("Failed to execute query: {:?}", err);
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
 
         let Some(auth) = result else {
             return Err((StatusCode::UNAUTHORIZED, "Invalid auth token"));
@@ -74,7 +85,6 @@ impl FromRequestParts<crate::AppState> for AuthenticatedUser {
     ) -> Result<Self, Self::Rejection> {
         let auth_user =
             AuthorizedUser::from_request_parts(&mut *parts, &state).await?;
-        // SHOULD INDICATE IF USER DOES NOT HAVE PERMISSION
         let Path(SubPath { sub_id }) =
             Path::<SubPath>::from_request_parts(parts, state)
                 .await
@@ -88,26 +98,18 @@ impl FromRequestParts<crate::AppState> for AuthenticatedUser {
         })?;
 
         let key_id = auth_user.key_id;
-        let result = sqlx::query!(
-            "SELECT key_id
-                FROM subscriptions
-                WHERE sub_id = $1",
-            &sub_id
-        )
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|err| match err {
-            sqlx::Error::RowNotFound => {
-                tracing::error!("subscription not found: {:?}", err);
-                (StatusCode::NOT_FOUND, "Subscription not found")
-            }
-            _ => {
-                tracing::error!("Failed to execute query: {:?}", err);
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-            }
-        })?;
+        let subscription_key_id =
+            crate::db_queries::get_subscription_key_id(&state.pool, sub_id)
+                .await
+                .map_err(|err| {
+                    tracing::error!("Failed to execute query: {:?}", err);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                })?;
+        let Some(subscription_key_id) = subscription_key_id else {
+            return Err((StatusCode::NOT_FOUND, "Subscription not found"));
+        };
 
-        if result.key_id != key_id {
+        if subscription_key_id != key_id {
             return Err((StatusCode::FORBIDDEN, "Not authorized"));
         }
         Ok(AuthenticatedUser { sub_id })
@@ -119,7 +121,7 @@ pub(crate) async fn require_admin(
     req: Request,
     next: Next,
 ) -> Response {
-    if auth_user.permission != "admin" {
+    if !has_permission(&auth_user, PermissionRequirement::Admin) {
         return (StatusCode::FORBIDDEN, "insufficient priviledges")
             .into_response();
     }
@@ -131,7 +133,7 @@ pub(crate) async fn require_sub(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if auth_user.permission != "subscribe" && auth_user.permission != "admin" {
+    if !has_permission(&auth_user, PermissionRequirement::Subscriber) {
         return (StatusCode::FORBIDDEN, "insufficient priviledges")
             .into_response();
     }

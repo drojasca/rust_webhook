@@ -1,5 +1,6 @@
 mod api_key;
 mod auth;
+mod db_queries;
 
 use axum::middleware::from_fn_with_state;
 use axum::{
@@ -18,12 +19,6 @@ use std::error::Error;
 use crate::auth::AuthorizedUser;
 
 const UNIQUE_VIOLATION_SQLSTATE: &str = "23505";
-
-#[derive(Debug, sqlx::FromRow)]
-struct EventType {
-    event_type: String,
-    event_schema: serde_json::Value,
-}
 
 #[derive(Serialize)]
 struct ApiKey {
@@ -111,9 +106,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .with_state(app_state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    axum::serve(listener, app).await.unwrap();
-
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
@@ -121,15 +115,14 @@ async fn initialize_event_schemas(
     pool: &Pool<Postgres>,
 ) -> Result<HashMap<String, Validator>, Box<dyn Error>> {
     let mut validator_map: HashMap<String, Validator> = HashMap::new();
-    let event_types = sqlx::query_as::<Postgres, EventType>(
-        "SELECT event_type, event_schema FROM event_types",
-    )
-    .fetch_all(pool)
-    .await?;
+    let event_types =
+        sqlx::query!("SELECT event_type, event_schema FROM event_types",)
+            .fetch_all(pool)
+            .await?;
 
-    for event_type in event_types {
-        let validator = jsonschema::validator_for(&event_type.event_schema)?;
-        validator_map.insert(event_type.event_type, validator);
+    for row in event_types {
+        let validator = jsonschema::validator_for(&row.event_schema)?;
+        validator_map.insert(row.event_type, validator);
     }
 
     Ok(validator_map)
@@ -175,45 +168,30 @@ async fn event_handler(
 async fn create_sub_handler(
     State(state): State<AppState>,
 ) -> Result<Json<ApiKey>, (StatusCode, &'static str)> {
-    let api_key = api_key::generate_api_key(api_key::Permission::Subscriber);
-    let key_hash = api_key::hash_key(&api_key);
-
-    let _ = sqlx::query!(
-        "INSERT INTO api_keys (key_hash, permission)
-        VALUES ($1, $2)",
-        key_hash,
-        "subscribe"
-    )
-    .execute(&state.pool)
-    .await
-    .map(|err| {
-        tracing::error!("Failed to execute query: {:?}", err);
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    });
-    let res = ApiKey { api_key };
-    Ok(Json(res))
+    create_api_key(&state, api_key::Permission::Subscriber).await
 }
 
 async fn create_pub_handler(
     State(state): State<AppState>,
 ) -> Result<Json<ApiKey>, (StatusCode, &'static str)> {
-    let api_key = api_key::generate_api_key(api_key::Permission::Publisher);
+    create_api_key(&state, api_key::Permission::Publisher).await
+}
+
+async fn create_api_key(
+    state: &AppState,
+    permission: api_key::Permission,
+) -> Result<Json<ApiKey>, (StatusCode, &'static str)> {
+    let permission_name = permission.as_str();
+    let api_key = api_key::generate_api_key(permission);
     let key_hash = api_key::hash_key(&api_key);
 
-    let _ = sqlx::query!(
-        "INSERT INTO api_keys (key_hash, permission)
-        VALUES ($1, $2)",
-        key_hash,
-        "publish"
-    )
-    .execute(&state.pool)
-    .await
-    .map_err(|err| {
-        tracing::error!("Failed to execute query: {:?}", err);
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    });
-    let res = ApiKey { api_key };
-    Ok(Json(res))
+    db_queries::insert_api_key(&state.pool, &key_hash, permission_name)
+        .await
+        .map_err(|err| {
+            tracing::error!("Failed to execute query: {:?}", err);
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+    Ok(Json(ApiKey { api_key }))
 }
 
 async fn sub_handler(
@@ -229,14 +207,11 @@ async fn sub_handler(
         (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     })?;
 
-    let res = sqlx::query!(
-        "INSERT INTO subscriptions (key_id, event_type)
-            VALUES ($1, $2)
-            RETURNING sub_id",
-        &auth_user.key_id,
-        &body.event
+    let res = db_queries::insert_subscription(
+        &mut *tx,
+        auth_user.key_id,
+        &body.event,
     )
-    .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
         let is_dup = err.as_database_error().is_some_and(|db_err| {
@@ -249,27 +224,18 @@ async fn sub_handler(
         tracing::error!("Failed to create subscription: {:?}", err);
         (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     })?;
-    let sub_id = res.sub_id.ok_or_else(|| {
-        tracing::error!("Created subscription without a sub_id");
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    })?;
+    let sub_id = res.sub_id;
 
     for url in body.post_urls {
-        let _ = sqlx::query!(
-            "INSERT INTO subscription_urls (sub_id, post_url)
-            VALUES ($1, $2)",
-            sub_id,
-            url
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| {
-            tracing::error!(
-                "Failed to associate subscription with url: {:?}",
-                err
-            );
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-        })?;
+        db_queries::insert_subscription_url(&mut *tx, sub_id, &url)
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    "Failed to associate subscription with url: {:?}",
+                    err
+                );
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
     }
 
     tx.commit().await.map_err(|err| {
@@ -294,9 +260,7 @@ async fn sub_update_handler(
         (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     })?;
 
-    sqlx::query("DELETE FROM subscription_urls WHERE sub_id = $1")
-        .bind(sub_id)
-        .execute(&mut *tx)
+    db_queries::delete_subscription_urls(&mut *tx, sub_id)
         .await
         .map_err(|err| {
             tracing::error!("Failed to delete subscription urls: {:?}", err);
@@ -304,21 +268,15 @@ async fn sub_update_handler(
         })?;
 
     for url in body.post_urls {
-        let _ = sqlx::query!(
-            "INSERT INTO subscription_urls (sub_id, post_url)
-            VALUES ($1, $2)",
-            sub_id,
-            url
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| {
-            tracing::error!(
-                "Failed to associate subscription with url: {:?}",
-                err
-            );
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-        })?;
+        db_queries::insert_subscription_url(&mut *tx, sub_id, &url)
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    "Failed to associate subscription with url: {:?}",
+                    err
+                );
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
     }
 
     tx.commit().await.map_err(|err| {
@@ -337,9 +295,7 @@ async fn sub_delete_handler(
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
     let sub_id = authenticated_user.sub_id;
 
-    sqlx::query("DELETE FROM subscriptions WHERE sub_id = $1")
-        .bind(sub_id)
-        .execute(&state.pool)
+    db_queries::delete_subscription(&state.pool, sub_id)
         .await
         .map_err(|err| {
             tracing::error!("Failed to delete subscription: {:?}", err);
