@@ -11,6 +11,11 @@ pub(crate) struct SubscriptionIdRecord {
     pub(crate) sub_id: Uuid,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct EventIdRecord {
+    pub(crate) event_id: Uuid,
+}
+
 pub(crate) async fn delete_subscription<'e, E>(
     executor: E,
     sub_id: Uuid,
@@ -130,4 +135,28 @@ where
     .fetch_optional(executor)
     .await?;
     Ok(row.map(|row| row.key_id))
+}
+
+pub(crate) async fn create_event<'e, E>(
+    executor: E,
+    key_id: Uuid,
+    event_name: String,
+    event: serde_json::Value,
+) -> Result<EventIdRecord, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let row = sqlx::query!(
+        "INSERT INTO events (event_type, event_date, key_id, payload)
+        VALUES ($1, CURRENT_TIMESTAMP, $2, $3)
+        RETURNING event_id AS \"event_id!\"",
+        event_name,
+        key_id,
+        event
+    )
+    .fetch_one(executor)
+    .await?;
+    Ok(EventIdRecord {
+        event_id: row.event_id,
+    })
 }

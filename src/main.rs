@@ -26,6 +26,11 @@ struct ApiKey {
 }
 
 #[derive(Serialize)]
+struct EventIdResponse {
+    event_id: String,
+}
+
+#[derive(Serialize)]
 struct SubId {
     sub_id: String,
 }
@@ -84,7 +89,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let app: Router = Router::new()
-        .route("/event", post(event_handler))
+        .route(
+            "/event",
+            post(event_handler).layer(from_fn_with_state(
+                app_state.clone(),
+                auth::require_pub,
+            )),
+        )
         .route("/create/subscriber", post(create_sub_handler))
         .route(
             "/create/publisher",
@@ -151,18 +162,33 @@ async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
 }
 
 async fn event_handler(
+    Extension(auth_user): Extension<AuthorizedUser>,
     State(state): State<AppState>,
     Json(body): Json<EventPayload>,
-) -> &'static str {
-    let Some(validator) = state.validators.get(&body.event_type) else {
-        return "Unknown\n";
+) -> Result<Json<EventIdResponse>, (StatusCode, &'static str)> {
+    let is_valid = match state.validators.get(&body.event_type) {
+        Some(validator) => validator.is_valid(&body.payload),
+        None => return Err((StatusCode::NOT_FOUND, "Unknown event")),
     };
-
-    if validator.is_valid(&body.payload) {
-        "Valid!\n"
-    } else {
-        "Invalid\n"
+    // TODO: check if event has subs before adding to table
+    if !is_valid {
+        return Err((StatusCode::BAD_REQUEST, "Invalid payload"));
     }
+
+    let event_record = db_queries::create_event(
+        &state.pool,
+        auth_user.key_id,
+        body.event_type,
+        body.payload,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!("Failed to insert event: {:?}", err);
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    })?;
+    let event_id = event_record.event_id.to_string();
+
+    Ok(Json(EventIdResponse { event_id }))
 }
 
 async fn create_sub_handler(
@@ -301,5 +327,5 @@ async fn sub_delete_handler(
             tracing::error!("Failed to delete subscription: {:?}", err);
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         })?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::OK)
 }

@@ -1,5 +1,8 @@
 # rust_webhook
 ## Testing
+
+Admin API key: `admin_test_key`
+
 ```sh
 docker compose up -d db --build
 DATABASE_URL='postgres://user:password@localhost:5433/my_database' cargo sqlx prepare
@@ -18,6 +21,7 @@ From inside the container, send a request with `curl`:
 
 ```sh
 curl -i -X POST http://localhost:3000/event \
+  -H 'bearer: YOUR_PUBLISHER_API_KEY' \
   -H 'Content-Type: application/json' \
   -d '{"event_type":"does.not.exist","payload":{}}'
 ```
@@ -31,11 +35,11 @@ Create a subscriber API key (returns the generated key as JSON):
 curl -i -X POST http://localhost:3000/create/subscriber
 ```
 
-Create a publisher API key (replace the placeholder with an authorized API key):
+Create a publisher API key using the local testing admin key:
 
 ```sh
 curl -i -X POST http://localhost:3000/create/publisher \
-  -H 'bearer: YOUR_ADMIN_API_KEY'
+  -H 'bearer: admin_test_key'
 ```
 
 Subscribe a subscriber API key to an event and one or more webhook URLs:
@@ -64,28 +68,32 @@ curl -i -X DELETE http://localhost:3000/subscription/YOUR_SUBSCRIPTION_ID \
   -H 'bearer: YOUR_SUBSCRIBER_API_KEY'
 ```
 
-Other example requests, which can also be run from your host:
+Use the publisher API key returned by `/create/publisher` in the `bearer`
+header for event requests:
 
-Valid `post.created` payload (returns `Valid!`):
+Valid `post.created` payload (`200 OK`):
 
 ```sh
 curl -i -X POST http://localhost:3000/event \
+  -H 'bearer: YOUR_PUBLISHER_API_KEY' \
   -H 'Content-Type: application/json' \
   -d '{"event_type":"post.created","payload":{"occurred_at":"2026-11-15T01:00:00Z","post_id":"pst_123","author_id":"usr_123","text":"Hello world"}}'
 ```
 
-Known event type with an invalid payload (returns `Invalid`):
+Known event type with an invalid payload (`400 Bad Request`):
 
 ```sh
 curl -i -X POST http://localhost:3000/event \
+  -H 'bearer: YOUR_PUBLISHER_API_KEY' \
   -H 'Content-Type: application/json' \
   -d '{"event_type":"post.created","payload":{"post_id":"pst_123"}}'
 ```
 
-Unknown event type (returns `Unknown`):
+Unknown event type (`404 Not Found`):
 
 ```sh
 curl -i -X POST http://localhost:3000/event \
+  -H 'bearer: YOUR_PUBLISHER_API_KEY' \
   -H 'Content-Type: application/json' \
   -d '{"event_type":"does.not.exist","payload":{}}'
 ```

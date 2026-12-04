@@ -19,6 +19,7 @@ pub(crate) struct AuthorizedUser {
 enum PermissionRequirement {
     Admin,
     Subscriber,
+    Publisher,
 }
 
 fn has_permission(
@@ -28,7 +29,12 @@ fn has_permission(
     match requirement {
         PermissionRequirement::Admin => user.permission == "admin",
         PermissionRequirement::Subscriber => {
-            user.permission == "subscribe" || user.permission == "admin"
+            user.permission == "subscribe"
+                || user.permission == "admin"
+                || user.permission == "publish"
+        }
+        PermissionRequirement::Publisher => {
+            user.permission == "publish" || user.permission == "admin"
         }
     }
 }
@@ -134,6 +140,19 @@ pub(crate) async fn require_sub(
     next: Next,
 ) -> Response {
     if !has_permission(&auth_user, PermissionRequirement::Subscriber) {
+        return (StatusCode::FORBIDDEN, "insufficient priviledges")
+            .into_response();
+    }
+    req.extensions_mut().insert(auth_user);
+    next.run(req).await
+}
+
+pub(crate) async fn require_pub(
+    auth_user: AuthorizedUser,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if !has_permission(&auth_user, PermissionRequirement::Publisher) {
         return (StatusCode::FORBIDDEN, "insufficient priviledges")
             .into_response();
     }
