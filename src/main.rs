@@ -1,6 +1,7 @@
 mod api_key;
 mod auth;
 mod db_queries;
+mod request_processor_util;
 
 use axum::middleware::from_fn_with_state;
 use axum::{
@@ -10,10 +11,10 @@ use axum::{
     Json, Router,
 };
 use jsonschema::Validator;
-use lapin::{Channel, Connection, ConnectionProperties};
-use serde::{Deserialize, Deserializer, Serialize};
-use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
-use std::collections::{HashMap, HashSet};
+use lapin::Channel;
+use serde::{Deserialize, Serialize};
+use sqlx::{Pool, Postgres};
+use std::collections::HashMap;
 use std::error::Error;
 
 use crate::auth::AuthorizedUser;
@@ -21,8 +22,8 @@ use crate::auth::AuthorizedUser;
 const UNIQUE_VIOLATION_SQLSTATE: &str = "23505";
 
 #[derive(Serialize)]
-struct ApiKey {
-    api_key: String,
+pub(crate) struct ApiKey {
+    pub(crate) api_key: String,
 }
 
 #[derive(Serialize)]
@@ -36,10 +37,10 @@ struct SubId {
 }
 
 #[derive(Clone)]
-struct AppState {
-    validators: HashMap<String, Validator>,
-    pool: Pool<Postgres>,
-    queue: Channel,
+pub(crate) struct AppState {
+    pub(crate) validators: HashMap<String, Validator>,
+    pub(crate) pool: Pool<Postgres>,
+    pub(crate) queue: Channel,
 }
 
 #[derive(Deserialize)]
@@ -48,39 +49,29 @@ struct EventPayload {
     payload: serde_json::Value,
 }
 
-fn deserialize_unique_urls<'de, D>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let urls = Vec::<String>::deserialize(deserializer)?;
-    let mut seen = HashSet::new();
-
-    Ok(urls
-        .into_iter()
-        .filter(|url| seen.insert(url.clone()))
-        .collect())
-}
-
 #[derive(Deserialize)]
 struct SubscribePayload {
-    #[serde(deserialize_with = "deserialize_unique_urls")]
+    #[serde(
+        deserialize_with = "request_processor_util::deserialize_unique_urls"
+    )]
     post_urls: Vec<String>,
     event: String,
 }
 
 #[derive(Deserialize)]
 struct UpdatePayload {
-    #[serde(deserialize_with = "deserialize_unique_urls")]
+    #[serde(
+        deserialize_with = "request_processor_util::deserialize_unique_urls"
+    )]
     post_urls: Vec<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let pool = initialize_db().await?;
-    let validators = initialize_event_schemas(&pool).await?;
-    let channel = initialize_rabbitmq().await?;
+    let pool = request_processor_util::initialize_db().await?;
+    let validators =
+        request_processor_util::initialize_event_schemas(&pool).await?;
+    let channel = request_processor_util::initialize_rabbitmq().await?;
 
     let app_state = AppState {
         validators,
@@ -122,45 +113,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn initialize_event_schemas(
-    pool: &Pool<Postgres>,
-) -> Result<HashMap<String, Validator>, Box<dyn Error>> {
-    let mut validator_map: HashMap<String, Validator> = HashMap::new();
-    let event_types =
-        sqlx::query!("SELECT event_type, event_schema FROM event_types",)
-            .fetch_all(pool)
-            .await?;
-
-    for row in event_types {
-        let validator = jsonschema::validator_for(&row.event_schema)?;
-        validator_map.insert(row.event_type, validator);
-    }
-
-    Ok(validator_map)
-}
-
-async fn initialize_db() -> Result<Pool<Postgres>, sqlx::Error> {
-    let url = "postgresql://user:password@db:5432/my_database";
-    let pool = PgPoolOptions::new().connect(&url).await?;
-    println!("Connected to the database!");
-    Ok(pool)
-}
-
-async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
-    // connect to RabbitMQ server
-    let connection = Connection::connect(
-        "amqp://guest:guest@rabbitmq:5672", // rabbitMQ connection string
-        ConnectionProperties::default(),
-    )
-    .await?;
-
-    // create a communication channel
-    let channel = connection.create_channel().await?;
-
-    println!("Initialized rabbitmq!");
-    Ok(channel)
-}
-
 async fn event_handler(
     Extension(auth_user): Extension<AuthorizedUser>,
     State(state): State<AppState>,
@@ -170,7 +122,6 @@ async fn event_handler(
         Some(validator) => validator.is_valid(&body.payload),
         None => return Err((StatusCode::NOT_FOUND, "Unknown event")),
     };
-    // TODO: check if event has subs before adding to table
     if !is_valid {
         return Err((StatusCode::BAD_REQUEST, "Invalid payload"));
     }
@@ -194,30 +145,21 @@ async fn event_handler(
 async fn create_sub_handler(
     State(state): State<AppState>,
 ) -> Result<Json<ApiKey>, (StatusCode, &'static str)> {
-    create_api_key(&state, api_key::Permission::Subscriber).await
+    request_processor_util::create_api_key(
+        &state,
+        api_key::Permission::Subscriber,
+    )
+    .await
 }
 
 async fn create_pub_handler(
     State(state): State<AppState>,
 ) -> Result<Json<ApiKey>, (StatusCode, &'static str)> {
-    create_api_key(&state, api_key::Permission::Publisher).await
-}
-
-async fn create_api_key(
-    state: &AppState,
-    permission: api_key::Permission,
-) -> Result<Json<ApiKey>, (StatusCode, &'static str)> {
-    let permission_name = permission.as_str();
-    let api_key = api_key::generate_api_key(permission);
-    let key_hash = api_key::hash_key(&api_key);
-
-    db_queries::insert_api_key(&state.pool, &key_hash, permission_name)
-        .await
-        .map_err(|err| {
-            tracing::error!("Failed to execute query: {:?}", err);
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-        })?;
-    Ok(Json(ApiKey { api_key }))
+    request_processor_util::create_api_key(
+        &state,
+        api_key::Permission::Publisher,
+    )
+    .await
 }
 
 async fn sub_handler(
