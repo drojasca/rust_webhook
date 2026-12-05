@@ -1,6 +1,7 @@
 mod api_key;
 mod auth;
 mod db_queries;
+mod orchestrator;
 mod request_processor_util;
 
 use axum::middleware::from_fn_with_state;
@@ -11,7 +12,6 @@ use axum::{
     Json, Router,
 };
 use jsonschema::Validator;
-use lapin::Channel;
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Postgres};
 use std::collections::HashMap;
@@ -40,7 +40,6 @@ struct SubId {
 pub(crate) struct AppState {
     pub(crate) validators: HashMap<String, Validator>,
     pub(crate) pool: Pool<Postgres>,
-    pub(crate) queue: Channel,
 }
 
 #[derive(Deserialize)]
@@ -68,16 +67,24 @@ struct UpdatePayload {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let pool = request_processor_util::initialize_db().await?;
+    let db_url = "postgresql://user:password@db:5432/my_database";
+    let pool = request_processor_util::initialize_db(db_url).await?;
+    match std::env::args().nth(1).as_deref() {
+        None | Some("server") => start_server(pool).await,
+        Some("notification-processor") => {
+            orchestrator::run(pool, db_url).await
+        }
+        Some(argument) => Err(format!(
+            "unknown mode {argument:?}; use `server` or `notification-processor`"
+        )
+        .into()),
+    }
+}
+
+async fn start_server(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
     let validators =
         request_processor_util::initialize_event_schemas(&pool).await?;
-    let channel = request_processor_util::initialize_rabbitmq().await?;
-
-    let app_state = AppState {
-        validators,
-        pool,
-        queue: channel,
-    };
+    let app_state = AppState { validators, pool };
 
     let app: Router = Router::new()
         .route(
@@ -112,7 +119,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     axum::serve(listener, app).await?;
     Ok(())
 }
-
 async fn event_handler(
     Extension(auth_user): Extension<AuthorizedUser>,
     State(state): State<AppState>,

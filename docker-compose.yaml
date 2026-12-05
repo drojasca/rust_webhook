@@ -11,6 +11,17 @@ services:
     ports:
       - "3000:3000"
 
+  notification_processor:
+    build:
+      context: .
+      target: final
+    command: ["/bin/server", "notification-processor"]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+
   rabbitmq:
     image: rabbitmq:management
     ports:

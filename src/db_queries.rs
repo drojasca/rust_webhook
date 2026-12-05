@@ -160,3 +160,23 @@ where
         event_id: row.event_id,
     })
 }
+
+pub(crate) async fn get_sub_info<'e, E>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<Vec<String>, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let rows = sqlx::query!(
+        "SELECT DISTINCT subscription_urls.post_url as url
+        FROM events
+        JOIN subscriptions ON subscriptions.event_type = events.event_type
+        JOIN subscription_urls ON subscriptions.sub_id = subscription_urls.sub_id
+        WHERE events.event_id = $1",
+        event_id,
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.url).collect())
+}

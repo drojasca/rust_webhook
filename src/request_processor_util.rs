@@ -39,8 +39,9 @@ pub(crate) async fn initialize_event_schemas(
     Ok(validator_map)
 }
 
-pub(crate) async fn initialize_db() -> Result<Pool<Postgres>, sqlx::Error> {
-    let url = "postgresql://user:password@db:5432/my_database";
+pub(crate) async fn initialize_db(
+    url: &str,
+) -> Result<Pool<Postgres>, sqlx::Error> {
     let pool = PgPoolOptions::new().connect(&url).await?;
     println!("Connected to the database!");
     Ok(pool)
