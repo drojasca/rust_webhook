@@ -132,17 +132,18 @@ async fn event_handler(
         return Err((StatusCode::BAD_REQUEST, "Invalid payload"));
     }
 
-    let event_record = db_queries::create_event(
+    let event_record = db_queries::create_event_with_deliveries(
         &state.pool,
         auth_user.key_id,
-        body.event_type,
+        &body.event_type,
         body.payload,
     )
     .await
     .map_err(|err| {
-        tracing::error!("Failed to insert event: {:?}", err);
+        tracing::error!("Failed to create event and deliveries: {:?}", err);
         (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     })?;
+
     let event_id = event_record.event_id.to_string();
 
     Ok(Json(EventIdResponse { event_id }))
@@ -176,15 +177,11 @@ async fn sub_handler(
     if !state.validators.contains_key(&body.event) {
         return Err((StatusCode::BAD_REQUEST, "Unknown event"));
     }
-    let mut tx = state.pool.begin().await.map_err(|err| {
-        tracing::error!("Failed to begin transaction: {:?}", err);
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    })?;
-
-    let res = db_queries::insert_subscription(
-        &mut *tx,
+    let res = db_queries::create_subscription_with_urls(
+        &state.pool,
         auth_user.key_id,
         &body.event,
+        &body.post_urls,
     )
     .await
     .map_err(|err| {
@@ -200,23 +197,6 @@ async fn sub_handler(
     })?;
     let sub_id = res.sub_id;
 
-    for url in body.post_urls {
-        db_queries::insert_subscription_url(&mut *tx, sub_id, &url)
-            .await
-            .map_err(|err| {
-                tracing::error!(
-                    "Failed to associate subscription with url: {:?}",
-                    err
-                );
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-            })?;
-    }
-
-    tx.commit().await.map_err(|err| {
-        tracing::error!("Transaction Failed: {:?}", err);
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    })?;
-
     Ok(Json(SubId {
         sub_id: sub_id.to_string(),
     }))
@@ -229,34 +209,12 @@ async fn sub_update_handler(
 ) -> Result<Json<SubId>, (StatusCode, &'static str)> {
     let sub_id = authenticated_user.sub_id;
 
-    let mut tx = state.pool.begin().await.map_err(|err| {
-        tracing::error!("Failed to begin transaction: {:?}", err);
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    })?;
-
-    db_queries::delete_subscription_urls(&mut *tx, sub_id)
+    db_queries::replace_subscription_urls(&state.pool, sub_id, &body.post_urls)
         .await
         .map_err(|err| {
-            tracing::error!("Failed to delete subscription urls: {:?}", err);
+            tracing::error!("Failed to replace subscription urls: {:?}", err);
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         })?;
-
-    for url in body.post_urls {
-        db_queries::insert_subscription_url(&mut *tx, sub_id, &url)
-            .await
-            .map_err(|err| {
-                tracing::error!(
-                    "Failed to associate subscription with url: {:?}",
-                    err
-                );
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-            })?;
-    }
-
-    tx.commit().await.map_err(|err| {
-        tracing::error!("Transaction Failed: {:?}", err);
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-    })?;
 
     Ok(Json(SubId {
         sub_id: sub_id.to_string(),

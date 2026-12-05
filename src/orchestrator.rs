@@ -1,10 +1,10 @@
 use lapin::Channel;
 use sqlx::{postgres::PgListener, Pool, Postgres};
 use std::error::Error;
+use std::time::Duration;
+use tokio::time::{self, MissedTickBehavior};
 
-use crate::{db_queries::get_sub_info, request_processor_util};
-
-use serde::Deserialize;
+use crate::{db_queries::get_new_deliveries, request_processor_util};
 
 pub(crate) async fn run(
     pool: Pool<Postgres>,
@@ -15,12 +15,17 @@ pub(crate) async fn run(
 
     // Subscribe to one or more channels
     listener.listen("outbox_change").await?;
+    let mut ticker = time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
-        let notification = listener.recv().await?;
-        let event_id = sqlx::types::Uuid::parse_str(notification.payload())?;
-        let temp_pool = &pool.clone();
-        let urls = get_sub_info(temp_pool, event_id).await?; // TODO: error handling
-        println!("number of urls: {}", urls.len());
+        ticker.tick().await;
+        let deliveries = get_new_deliveries(&pool).await?;
+        for delivery in deliveries {
+            println!(
+                "deliveryId: {}, lock_id: {}",
+                delivery.delivery_id, delivery.lock_id
+            );
+        }
     }
 }

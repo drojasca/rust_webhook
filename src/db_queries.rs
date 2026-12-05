@@ -1,4 +1,4 @@
-use sqlx::{types::Uuid, Executor, Postgres};
+use sqlx::{types::Uuid, Executor, Pool, Postgres, Transaction};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct ApiKeyRecord {
@@ -14,6 +14,18 @@ pub(crate) struct SubscriptionIdRecord {
 #[derive(sqlx::FromRow)]
 pub(crate) struct EventIdRecord {
     pub(crate) event_id: Uuid,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct DeliveryInfo {
+    pub(crate) delivery_id: Uuid,
+    pub(crate) lock_id: Uuid,
+}
+
+pub(crate) async fn begin_transaction(
+    pool: &Pool<Postgres>,
+) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+    pool.begin().await
 }
 
 pub(crate) async fn delete_subscription<'e, E>(
@@ -161,6 +173,75 @@ where
     })
 }
 
+pub(crate) async fn create_event_with_deliveries(
+    pool: &Pool<Postgres>,
+    key_id: Uuid,
+    event_type: &str,
+    payload: serde_json::Value,
+) -> Result<EventIdRecord, sqlx::Error> {
+    let mut tx = begin_transaction(pool).await?;
+    let event =
+        create_event(&mut *tx, key_id, event_type.to_owned(), payload).await?;
+    create_deliveries(&mut *tx, event_type, event.event_id).await?;
+    tx.commit().await?;
+    Ok(event)
+}
+
+async fn create_deliveries<'e, E>(
+    executor: E,
+    event_type: &str,
+    event_id: Uuid,
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let _ = sqlx::query!(
+        "INSERT INTO deliveries (event_id, post_url)
+        SELECT $1, subscription_urls.post_url
+        FROM subscriptions
+        INNER JOIN subscription_urls ON subscriptions.sub_id = subscription_urls.sub_id
+        WHERE subscriptions.event_type = $2",
+        event_id,
+        event_type,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn create_subscription_with_urls(
+    pool: &Pool<Postgres>,
+    key_id: Uuid,
+    event_type: &str,
+    post_urls: &[String],
+) -> Result<SubscriptionIdRecord, sqlx::Error> {
+    let mut tx = begin_transaction(pool).await?;
+    let subscription =
+        insert_subscription(&mut *tx, key_id, event_type).await?;
+
+    for url in post_urls {
+        insert_subscription_url(&mut *tx, subscription.sub_id, url).await?;
+    }
+
+    tx.commit().await?;
+    Ok(subscription)
+}
+
+pub(crate) async fn replace_subscription_urls(
+    pool: &Pool<Postgres>,
+    sub_id: Uuid,
+    post_urls: &[String],
+) -> Result<(), sqlx::Error> {
+    let mut tx = begin_transaction(pool).await?;
+    delete_subscription_urls(&mut *tx, sub_id).await?;
+
+    for url in post_urls {
+        insert_subscription_url(&mut *tx, sub_id, url).await?;
+    }
+
+    tx.commit().await
+}
+
 pub(crate) async fn get_sub_info<'e, E>(
     executor: E,
     event_id: Uuid,
@@ -179,4 +260,41 @@ where
     .fetch_all(executor)
     .await?;
     Ok(rows.into_iter().map(|row| row.url).collect())
+}
+
+pub(crate) async fn get_new_deliveries<'e, E>(
+    executor: E,
+) -> Result<Vec<DeliveryInfo>, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let rows = sqlx::query!(
+        "WITH pending AS (
+            SELECT delivery_id
+            FROM deliveries
+            WHERE event_status = 'Unpublished'
+            OR (
+                event_status = 'Publishing'
+                AND lock_expire < NOW()
+            )
+            LIMIT 100
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE deliveries
+        SET lock_id = gen_random_uuid(),
+        lock_expire = NOW() + INTERVAL '1 minute',
+        event_status = 'Publishing'
+        FROM pending
+        WHERE deliveries.delivery_id = pending.delivery_id
+        RETURNING deliveries.delivery_id, deliveries.lock_id as \"lock_id!\""
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DeliveryInfo {
+            delivery_id: row.delivery_id,
+            lock_id: row.lock_id,
+        })
+        .collect())
 }
