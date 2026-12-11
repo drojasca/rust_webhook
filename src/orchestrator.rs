@@ -1,17 +1,17 @@
 use lapin::{
-    options::{
-        BasicPublishOptions, ExchangeDeclareOptions, QueueBindOptions,
-        QueueDeclareOptions,
-    },
+    options::BasicPublishOptions,
     types::{AMQPValue, FieldTable},
-    BasicProperties, Channel, ExchangeKind,
+    BasicProperties,
 };
-use sqlx::{postgres::PgListener, Pool, Postgres};
+use sqlx::{Pool, Postgres};
 use std::error::Error;
 use std::time::Duration;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::{db_queries::get_new_deliveries, request_processor_util};
+use crate::{
+    db_queries::{get_new_deliveries, set_delivery_status},
+    rabbitmq_helpers,
+};
 
 #[derive(serde::Serialize)]
 pub(crate) struct EventMessage {
@@ -19,15 +19,9 @@ pub(crate) struct EventMessage {
     delivery_id: String,
 }
 
-pub(crate) async fn run(
-    pool: Pool<Postgres>,
-    db_url: &str,
-) -> Result<(), Box<dyn Error>> {
-    let channel = initialize_rabbitmq().await?;
-    let mut listener = PgListener::connect(db_url).await?;
+pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
+    let channel = rabbitmq_helpers::initialize_rabbitmq().await?;
     println!("Producer Ready!");
-    // Subscribe to one or more channels
-    listener.listen("outbox_change").await?;
     let mut ticker = time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -49,128 +43,76 @@ pub(crate) async fn run(
             };
 
             let payload = serde_json::to_vec(&message)?;
-            channel
+            let publish_result = channel
                 .basic_publish(
-                    "events.exchange".into(),
-                    "event".into(),
+                    rabbitmq_helpers::EVENTS_EXCHANGE.into(),
+                    rabbitmq_helpers::EVENT_ROUTING_KEY.into(),
                     BasicPublishOptions::default(),
                     &payload,
                     properties,
                 )
-                .await?; // TODO: error handling, update db
+                .await;
+            let event_status = match publish_result {
+                Err(err) => {
+                    tracing::error!(
+                        "Delivery {:?} failed to publish: {:?}",
+                        delivery.delivery_id,
+                        err
+                    );
+                    "Failed"
+                }
+                Ok(confirmation) => match confirmation.await {
+                    Ok(lapin::Confirmation::Ack(_)) => "Published",
+                    Ok(lapin::Confirmation::Nack(_)) => {
+                        tracing::error!(
+                            "RabbitMQ negatively acknowledged delivery {:?}",
+                            delivery.delivery_id
+                        );
+                        "Failed"
+                    }
+                    Ok(lapin::Confirmation::NotRequested) => {
+                        tracing::error!(
+                            "RabbitMQ confirmation was not requested for delivery {:?}",
+                            delivery.delivery_id
+                        );
+                        "Failed"
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "Waiting for RabbitMQ confirmation failed for delivery {:?}: {:?}",
+                            delivery.delivery_id,
+                            err
+                        );
+                        "Failed"
+                    }
+                },
+            };
+            let db_result = set_delivery_status(
+                &pool,
+                delivery.delivery_id,
+                delivery.lock_id,
+                event_status,
+            )
+            .await
+            .map_err(|err| err);
+
+            match db_result {
+                Ok(rows_updated) => {
+                    if rows_updated == 0 {
+                        tracing::error!(
+                            "Delivery {:?} failed to update status due to lock changing",
+                            delivery.delivery_id,
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "Delivery {:?} failed to update status: {:?}",
+                        delivery.delivery_id,
+                        err
+                    );
+                }
+            }
         }
     }
-}
-
-async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
-    let channel = request_processor_util::initialize_rabbitmq().await?;
-    // TODO: cleanup
-    // 1. Declare the Dead Letter Exchange (DLX)
-    channel
-        .exchange_declare(
-            "events.dlx".into(),
-            ExchangeKind::Direct,
-            ExchangeDeclareOptions {
-                durable: true,
-                ..Default::default()
-            },
-            FieldTable::default(),
-        )
-        .await?;
-
-    // 2. Declare the Dead Letter Queue (DLQ) and bind it to the DLX
-    channel
-        .queue_declare(
-            "events.dlq".into(),
-            QueueDeclareOptions {
-                durable: true,
-                ..Default::default()
-            },
-            FieldTable::default(),
-        )
-        .await?;
-
-    channel
-        .queue_bind(
-            "events.dlq".into(),
-            "events.dlx".into(),
-            "event.failed".into(), // Routing key for dead-lettered messages
-            QueueBindOptions::default(),
-            FieldTable::default(),
-        )
-        .await?;
-
-    let mut event_queue_args = FieldTable::default();
-    event_queue_args.insert(
-        "x-dead-letter-exchange".into(),
-        AMQPValue::LongString("events.dlx".into()),
-    );
-    // Optional: overrides the original routing key when dead-lettered
-    event_queue_args.insert(
-        "x-dead-letter-routing-key".into(),
-        AMQPValue::LongString("event.failed".into()),
-    );
-
-    let mut event_retry_queue_args = FieldTable::default();
-    event_retry_queue_args.insert(
-        "x-dead-letter-exchange".into(),
-        AMQPValue::LongString("events.exchange".into()),
-    );
-
-    event_retry_queue_args.insert(
-        "x-dead-letter-routing-key".into(),
-        AMQPValue::LongString("event".into()),
-    );
-
-    event_retry_queue_args
-        .insert("x-message-ttl".into(), AMQPValue::LongUInt(1_000));
-
-    channel
-        .exchange_declare(
-            "events.exchange".into(),
-            ExchangeKind::Direct,
-            ExchangeDeclareOptions {
-                durable: true,
-                ..Default::default()
-            },
-            FieldTable::default(),
-        )
-        .await?;
-
-    let _event_queue = channel
-        .queue_declare(
-            "events.queue".into(),
-            QueueDeclareOptions::durable(),
-            event_queue_args,
-        )
-        .await?;
-
-    channel
-        .queue_bind(
-            "events.queue".into(),
-            "events.exchange".into(),
-            "event".into(),
-            QueueBindOptions::default(),
-            FieldTable::default(),
-        )
-        .await?;
-
-    let _event_retry_queue = channel
-        .queue_declare(
-            "events.retry.queue".into(),
-            QueueDeclareOptions::durable(),
-            event_retry_queue_args,
-        )
-        .await?;
-
-    channel
-        .queue_bind(
-            "events.retry.queue".into(),
-            "events.exchange".into(),
-            "events.retry".into(),
-            QueueBindOptions::default(),
-            FieldTable::default(),
-        )
-        .await?;
-    Ok(channel)
 }

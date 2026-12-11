@@ -2,6 +2,7 @@ mod api_key;
 mod auth;
 mod db_queries;
 mod orchestrator;
+mod rabbitmq_helpers;
 mod request_processor_util;
 
 use axum::middleware::from_fn_with_state;
@@ -72,7 +73,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().nth(1).as_deref() {
         None | Some("server") => start_server(pool).await,
         Some("notification-processor") => {
-            orchestrator::run(pool, db_url).await
+            orchestrator::run(pool).await
         }
         Some(argument) => Err(format!(
             "unknown mode {argument:?}; use `server` or `notification-processor`"

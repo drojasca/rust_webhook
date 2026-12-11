@@ -298,3 +298,26 @@ where
         })
         .collect())
 }
+
+pub(crate) async fn set_delivery_status<'e, E>(
+    executor: E,
+    delivery_id: Uuid,
+    lock_id: Uuid,
+    event_status: &str,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let result = sqlx::query!(
+        "UPDATE deliveries
+        SET event_status = $1
+        WHERE delivery_id = $2
+        AND lock_id = $3",
+        event_status,
+        delivery_id,
+        lock_id
+    )
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}

@@ -1,7 +1,6 @@
 use crate::{api_key, db_queries, ApiKey, AppState};
 use axum::{http::StatusCode, Json};
 use jsonschema::Validator;
-use lapin::{Channel, Connection, ConnectionProperties};
 use serde::{Deserialize, Deserializer};
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
 use std::collections::{HashMap, HashSet};
@@ -45,18 +44,6 @@ pub(crate) async fn initialize_db(
     let pool = PgPoolOptions::new().connect(&url).await?;
     println!("Connected to the database!");
     Ok(pool)
-}
-
-pub(crate) async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
-    let connection = Connection::connect(
-        "amqp://guest:guest@rabbitmq:5672", // rabbitMQ connection string,
-        ConnectionProperties::default(),
-    )
-    .await?;
-
-    let channel = connection.create_channel().await?;
-    println!("Initialized rabbitmq!");
-    Ok(channel)
 }
 
 pub(crate) async fn create_api_key(
