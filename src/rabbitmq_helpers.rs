@@ -1,23 +1,26 @@
 use lapin::{
     options::{
-        ConfirmSelectOptions, ExchangeDeclareOptions, QueueBindOptions,
-        QueueDeclareOptions,
+        BasicPublishOptions, ConfirmSelectOptions, ExchangeDeclareOptions,
+        QueueBindOptions, QueueDeclareOptions,
     },
     types::{AMQPValue, FieldTable},
-    Channel, Connection, ConnectionProperties, ExchangeKind,
+    BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind,
 };
 use std::error::Error;
+use std::io;
 
 pub(crate) const EVENTS_DLX: &str = "events.dlx";
 pub(crate) const EVENTS_EXCHANGE: &str = "events.exchange";
 
+pub(crate) const MAX_ATTEMPTS: &i32 = &3;
+
 const EVENTS_DLQ: &str = "events.dlq";
-const EVENTS_QUEUE: &str = "events.queue";
+pub(crate) const EVENTS_QUEUE: &str = "events.queue";
 const EVENTS_RETRY_QUEUE: &str = "events.retry.queue";
 
 pub(crate) const EVENT_ROUTING_KEY: &str = "event";
 const EVENT_FAILED_ROUTING_KEY: &str = "event.failed";
-const EVENTS_RETRY_ROUTING_KEY: &str = "events.retry";
+pub(crate) const EVENTS_RETRY_ROUTING_KEY: &str = "events.retry";
 
 pub(crate) async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
     let connection = Connection::connect(
@@ -32,6 +35,41 @@ pub(crate) async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
         .await?;
     println!("Initialized rabbitmq!");
     Ok(channel)
+}
+
+pub(crate) async fn publish_to_exchange(
+    channel: &Channel,
+    exchange_name: &str,
+    routing_key: &str,
+    attempt: i32,
+    payload: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    let mut headers = FieldTable::default();
+    headers.insert("x-attempt".into(), AMQPValue::LongInt(attempt));
+    let properties = BasicProperties::default().with_headers(headers);
+
+    let confirmation = channel
+        .basic_publish(
+            exchange_name.into(),
+            routing_key.into(),
+            BasicPublishOptions::default(),
+            payload,
+            properties,
+        )
+        .await?
+        .await?;
+
+    match confirmation {
+        lapin::Confirmation::Ack(_) => Ok(()),
+        lapin::Confirmation::Nack(_) => Err(io::Error::other(format!(
+            "RabbitMQ negatively acknowledged publish to exchange {exchange_name:?} with routing key {routing_key:?}"
+        ))
+        .into()),
+        lapin::Confirmation::NotRequested => Err(io::Error::other(
+            "RabbitMQ publisher confirmation was not requested",
+        )
+        .into()),
+    }
 }
 
 pub(crate) async fn setup_queues(

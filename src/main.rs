@@ -4,6 +4,7 @@ mod db_queries;
 mod orchestrator;
 mod rabbitmq_helpers;
 mod request_processor_util;
+mod workers;
 
 use axum::middleware::from_fn_with_state;
 use axum::{
@@ -68,6 +69,9 @@ struct UpdatePayload {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
     let db_url = "postgresql://user:password@db:5432/my_database";
     let pool = request_processor_util::initialize_db(db_url).await?;
     match std::env::args().nth(1).as_deref() {
@@ -75,6 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some("notification-processor") => {
             orchestrator::run(pool).await
         }
+        Some("workers") => workers::run().await,
         Some(argument) => Err(format!(
             "unknown mode {argument:?}; use `server` or `notification-processor`"
         )

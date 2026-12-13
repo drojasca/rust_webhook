@@ -1,8 +1,3 @@
-use lapin::{
-    options::BasicPublishOptions,
-    types::{AMQPValue, FieldTable},
-    BasicProperties,
-};
 use sqlx::{Pool, Postgres};
 use std::error::Error;
 use std::time::Duration;
@@ -13,10 +8,10 @@ use crate::{
     rabbitmq_helpers,
 };
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct EventMessage {
     #[serde(rename = "deliveryId")]
-    delivery_id: String,
+    pub(crate) delivery_id: String,
 }
 
 pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
@@ -24,7 +19,7 @@ pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
     println!("Producer Ready!");
     let mut ticker = time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
+    // TODO: MULTITHREAD
     loop {
         ticker.tick().await;
         let deliveries = get_new_deliveries(&pool).await?;
@@ -34,25 +29,21 @@ pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
                 delivery.delivery_id, delivery.lock_id
             );
 
-            let mut headers = FieldTable::default();
-            headers.insert("x-attempt".into(), AMQPValue::LongInt(1));
-
-            let properties = BasicProperties::default().with_headers(headers);
             let message = EventMessage {
                 delivery_id: delivery.delivery_id.to_string(),
             };
 
             let payload = serde_json::to_vec(&message)?;
-            let publish_result = channel
-                .basic_publish(
-                    rabbitmq_helpers::EVENTS_EXCHANGE.into(),
-                    rabbitmq_helpers::EVENT_ROUTING_KEY.into(),
-                    BasicPublishOptions::default(),
-                    &payload,
-                    properties,
-                )
-                .await;
-            let event_status = match publish_result {
+            let event_status = match rabbitmq_helpers::publish_to_exchange(
+                &channel,
+                rabbitmq_helpers::EVENTS_EXCHANGE,
+                rabbitmq_helpers::EVENT_ROUTING_KEY,
+                1,
+                &payload,
+            )
+            .await
+            {
+                Ok(()) => "Published",
                 Err(err) => {
                     tracing::error!(
                         "Delivery {:?} failed to publish: {:?}",
@@ -61,31 +52,6 @@ pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
                     );
                     "Failed"
                 }
-                Ok(confirmation) => match confirmation.await {
-                    Ok(lapin::Confirmation::Ack(_)) => "Published",
-                    Ok(lapin::Confirmation::Nack(_)) => {
-                        tracing::error!(
-                            "RabbitMQ negatively acknowledged delivery {:?}",
-                            delivery.delivery_id
-                        );
-                        "Failed"
-                    }
-                    Ok(lapin::Confirmation::NotRequested) => {
-                        tracing::error!(
-                            "RabbitMQ confirmation was not requested for delivery {:?}",
-                            delivery.delivery_id
-                        );
-                        "Failed"
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            "Waiting for RabbitMQ confirmation failed for delivery {:?}: {:?}",
-                            delivery.delivery_id,
-                            err
-                        );
-                        "Failed"
-                    }
-                },
             };
             let db_result = set_delivery_status(
                 &pool,

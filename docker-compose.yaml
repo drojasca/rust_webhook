@@ -21,6 +21,17 @@ services:
         condition: service_healthy
       db:
         condition: service_healthy
+  
+  message_processor:
+    build:
+      context: .
+      target: final
+    command: ["/bin/server", "workers"]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      db:
+        condition: service_healthy
 
   rabbitmq:
     image: rabbitmq:management

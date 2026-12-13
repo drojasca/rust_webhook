@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
+futures-lite = "2.7.0"
 hex = "0.4.3"
 jsonschema = "0.61.2"
 lapin = "4.12.3"
