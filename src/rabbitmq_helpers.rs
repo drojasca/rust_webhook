@@ -1,10 +1,13 @@
 use lapin::{
+    message::Delivery,
     options::{
+        BasicAckOptions, BasicConsumeOptions, BasicNackOptions,
         BasicPublishOptions, ConfirmSelectOptions, ExchangeDeclareOptions,
         QueueBindOptions, QueueDeclareOptions,
     },
     types::{AMQPValue, FieldTable},
-    BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind,
+    BasicProperties, Channel, Connection, ConnectionProperties, Consumer,
+    ExchangeKind,
 };
 use std::error::Error;
 use std::io;
@@ -12,7 +15,7 @@ use std::io;
 pub(crate) const EVENTS_DLX: &str = "events.dlx";
 pub(crate) const EVENTS_EXCHANGE: &str = "events.exchange";
 
-pub(crate) const MAX_ATTEMPTS: &i32 = &3;
+pub(crate) const MAX_ATTEMPTS: i32 = 3;
 
 const EVENTS_DLQ: &str = "events.dlq";
 pub(crate) const EVENTS_QUEUE: &str = "events.queue";
@@ -21,6 +24,53 @@ const EVENTS_RETRY_QUEUE: &str = "events.retry.queue";
 pub(crate) const EVENT_ROUTING_KEY: &str = "event";
 const EVENT_FAILED_ROUTING_KEY: &str = "event.failed";
 pub(crate) const EVENTS_RETRY_ROUTING_KEY: &str = "events.retry";
+
+pub(crate) async fn nack_delivery(delivery: &Delivery, context: &str) {
+    if let Err(err) = delivery.nack(BasicNackOptions::default()).await {
+        tracing::error!("Failed to reject message after {context}: {err}");
+    }
+}
+
+pub(crate) async fn ack_delivery(delivery: &Delivery, context: &str) {
+    if let Err(err) = delivery.ack(BasicAckOptions::default()).await {
+        tracing::error!("Failed to acknowledge message after {context}: {err}");
+    }
+}
+
+pub(crate) async fn create_event_consumer(
+    channel: &Channel,
+    consumer_tag: String,
+) -> Result<Consumer, Box<dyn Error>> {
+    let consumer = channel
+        .basic_consume(
+            EVENTS_QUEUE.into(),
+            consumer_tag.into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+
+    Ok(consumer)
+}
+
+pub(crate) fn get_attempt(headers: Option<&FieldTable>) -> Option<i32> {
+    let headers = headers?;
+
+    match headers.inner().get("x-attempt") {
+        Some(AMQPValue::LongInt(attempt)) => {
+            tracing::info!("Attempt: {attempt}");
+            Some(*attempt)
+        }
+        Some(other) => {
+            tracing::warn!("Unexpected x-attempt header value: {other:?}");
+            None
+        }
+        None => {
+            tracing::warn!("Message has no x-attempt header");
+            None
+        }
+    }
+}
 
 pub(crate) async fn initialize_rabbitmq() -> Result<Channel, Box<dyn Error>> {
     let connection = Connection::connect(
@@ -69,6 +119,48 @@ pub(crate) async fn publish_to_exchange(
             "RabbitMQ publisher confirmation was not requested",
         )
         .into()),
+    }
+}
+
+pub(crate) enum EventPublishMode {
+    New,
+    Retry,
+}
+
+pub(crate) async fn publish_event_message(
+    channel: &Channel,
+    mode: EventPublishMode,
+    attempt: i32,
+    payload: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    let routing_key = match mode {
+        EventPublishMode::New => EVENT_ROUTING_KEY,
+        EventPublishMode::Retry => EVENTS_RETRY_ROUTING_KEY,
+    };
+
+    publish_to_exchange(channel, EVENTS_EXCHANGE, routing_key, attempt, payload)
+        .await
+}
+
+pub(crate) async fn publish_retry_message(
+    channel: &Channel,
+    delivery: &Delivery,
+    attempt: i32,
+) -> () {
+    match publish_event_message(
+        channel,
+        EventPublishMode::Retry,
+        attempt + 1,
+        &delivery.data,
+    )
+    .await
+    .map_err(|err| err.to_string())
+    {
+        Ok(()) => ack_delivery(delivery, "retry publish").await,
+        Err(err) => {
+            tracing::error!("Failed to write message back: {err}");
+            nack_delivery(delivery, "retry publish failed").await;
+        }
     }
 }
 

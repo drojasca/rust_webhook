@@ -22,6 +22,11 @@ pub(crate) struct DeliveryInfo {
     pub(crate) lock_id: Uuid,
 }
 
+pub(crate) struct DeliveryPost {
+    pub(crate) delivery_id: Uuid,
+    pub(crate) post_url: String,
+}
+
 pub(crate) async fn begin_transaction(
     pool: &Pool<Postgres>,
 ) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
@@ -319,5 +324,63 @@ where
     )
     .execute(executor)
     .await?;
+    Ok(result.rows_affected())
+}
+
+pub(crate) async fn get_delivery_info<'e, E>(
+    executor: E,
+    delivery_id: &str,
+    lock_id: &str,
+) -> Result<Option<DeliveryPost>, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let delivery_id = Uuid::parse_str(delivery_id)
+        .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+    let lock_id = Uuid::parse_str(lock_id)
+        .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+
+    let row = sqlx::query!(
+        "SELECT post_url, delivery_id
+        FROM deliveries
+        WHERE delivery_id = $1
+        AND lock_id = $2
+        AND event_status != 'Complete'",
+        delivery_id,
+        lock_id
+    )
+    .fetch_optional(executor)
+    .await?;
+
+    Ok(row.map(|row| DeliveryPost {
+        delivery_id: row.delivery_id,
+        post_url: row.post_url,
+    }))
+}
+
+pub(crate) async fn fail_delivery<'e, E>(
+    executor: E,
+    delivery_id: &str,
+    lock_id: &str,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let delivery_id = Uuid::parse_str(delivery_id)
+        .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+    let lock_id = Uuid::parse_str(lock_id)
+        .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+
+    let result = sqlx::query!(
+        "UPDATE deliveries
+        SET event_status = 'Failed'
+        WHERE delivery_id = $1
+        AND lock_id = $2",
+        delivery_id,
+        lock_id
+    )
+    .execute(executor)
+    .await?;
+
     Ok(result.rows_affected())
 }

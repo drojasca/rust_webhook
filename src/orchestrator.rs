@@ -12,6 +12,8 @@ use crate::{
 pub(crate) struct EventMessage {
     #[serde(rename = "deliveryId")]
     pub(crate) delivery_id: String,
+    #[serde(rename = "lockId")]
+    pub(crate) lock_id: String,
 }
 
 pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
@@ -31,13 +33,13 @@ pub(crate) async fn run(pool: Pool<Postgres>) -> Result<(), Box<dyn Error>> {
 
             let message = EventMessage {
                 delivery_id: delivery.delivery_id.to_string(),
+                lock_id: delivery.lock_id.to_string(),
             };
 
             let payload = serde_json::to_vec(&message)?;
-            let event_status = match rabbitmq_helpers::publish_to_exchange(
+            let event_status = match rabbitmq_helpers::publish_event_message(
                 &channel,
-                rabbitmq_helpers::EVENTS_EXCHANGE,
-                rabbitmq_helpers::EVENT_ROUTING_KEY,
+                rabbitmq_helpers::EventPublishMode::New,
                 1,
                 &payload,
             )

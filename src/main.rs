@@ -79,7 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some("notification-processor") => {
             orchestrator::run(pool).await
         }
-        Some("workers") => workers::run().await,
+        Some("workers") => workers::run(pool, 10).await,
         Some(argument) => Err(format!(
             "unknown mode {argument:?}; use `server` or `notification-processor`"
         )
